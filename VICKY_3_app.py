@@ -20,7 +20,6 @@ st.set_page_config(
     layout="wide",
 )
 
-# Version-safe stretch arguments across Streamlit releases
 _USE_NEW_WIDTH = "width" in inspect.signature(st.button).parameters
 STRETCH_KW = {"width": "stretch"} if _USE_NEW_WIDTH else {"use_container_width": True}
 PLOT_STRETCH = (
@@ -119,7 +118,6 @@ def cb_discrete_post_to_prior(post_vals):
         st.session_state[f"t5_disc_p_{idx}"] = round(float(val), 4)
 
 
-# Auto-jump JS when restoring a bookmark
 if st.session_state.get("tab_jump_target") is not None:
     _jump_idx = int(st.session_state["tab_jump_target"])
     st.session_state["tab_jump_target"] = None
@@ -222,12 +220,20 @@ def load_data(file_source):
     df_raw["year"] = df_raw["date"].dt.year
 
     df = df_raw.sort_values("date").groupby(["country", "year"]).last().reset_index()
-    df["gdpGrowth"] = df.groupby("country")["gdp"].pct_change(fill_method=None)
-    df["gdpcGrowth"] = df.groupby("country")["gdpc"].pct_change(fill_method=None)
-    df["popGrowth"] = df.groupby("country")["population"].pct_change(fill_method=None)
-    df["solGrowth"] = df.groupby("country")["sol"].pct_change(fill_method=None)
-    df["logGdpGrowth"] = np.log1p(df["gdpGrowth"].where(df["gdpGrowth"] > -0.999))
-    df["logGdpcGrowth"] = np.log1p(df["gdpcGrowth"].where(df["gdpcGrowth"] > -0.999))
+
+    # Compute growth rates and purge +/-inf caused by 0 -> positive transitions
+    for lvl_col, gr_col in [
+        ("gdp", "gdpGrowth"),
+        ("gdpc", "gdpcGrowth"),
+        ("population", "popGrowth"),
+        ("sol", "solGrowth"),
+    ]:
+        clean_lvl = df[lvl_col].where(df[lvl_col] > 0)
+        df[gr_col] = clean_lvl.groupby(df["country"]).pct_change(fill_method=None)
+        df[gr_col] = df[gr_col].replace([np.inf, -np.inf], np.nan)
+
+    df["logGdpGrowth"] = np.log1p(df["gdpGrowth"].where(df["gdpGrowth"] > -0.999)).replace([np.inf, -np.inf], np.nan)
+    df["logGdpcGrowth"] = np.log1p(df["gdpcGrowth"].where(df["gdpcGrowth"] > -0.999)).replace([np.inf, -np.inf], np.nan)
     return df
 
 
@@ -239,7 +245,7 @@ def safe_cagr(start_val, end_val, periods):
 
 def rolling_cagr(series, window):
     return series.rolling(window=window, min_periods=1).apply(
-        lambda x: np.prod(1.0 + x) ** (1.0 / len(x)) - 1.0 if (1.0 + x > 0).all() else np.nan,
+        lambda x: np.prod(1.0 + x) ** (1.0 / len(x)) - 1.0 if (np.isfinite(x).all() and (1.0 + x > 0).all()) else np.nan,
         raw=True,
     )
 
@@ -248,7 +254,7 @@ def hp_filter(y, lamb=6.25):
     """Hodrick-Prescott filter (Ravn-Uhlig annual default lambda=6.25). Returns (trend, cycle)."""
     y_arr = np.asarray(y, dtype=float)
     n = len(y_arr)
-    if n < 4 or np.isnan(y_arr).any():
+    if n < 4 or not np.isfinite(y_arr).all():
         return y_arr.copy(), np.zeros_like(y_arr)
     d = np.zeros((n - 2, n))
     for i in range(n - 2):
@@ -262,10 +268,7 @@ def hp_filter(y, lamb=6.25):
 
 
 def detect_crises(df_country, min_drawdown=0.0):
-    """
-    Identifies peak-to-trough-to-recovery economic contractions.
-    min_drawdown is a positive proportion (e.g., 0.02 means contractions of at least -2%).
-    """
+    """Identifies peak-to-trough-to-recovery economic contractions."""
     df_c = df_country.dropna(subset=["gdp"]).sort_values("year").reset_index(drop=True)
     if df_c.empty:
         return pd.DataFrame(), pd.DataFrame()
@@ -316,36 +319,55 @@ def detect_crises(df_country, min_drawdown=0.0):
 
 
 def empirical_bayes_cagr(df_all, col="logGdpGrowth"):
-    """Normal-Normal Empirical Bayes shrinkage on country annual log-growth rates."""
+    """
+    Robust Normal-Normal Empirical Bayes shrinkage on country annual log-growth rates.
+    Purges infinities and clips extreme unification outliers when fitting the global prior.
+    """
     summary = []
     for tag, grp in df_all.groupby("country"):
-        vals = grp[col].dropna()
+        vals = grp[col].replace([np.inf, -np.inf], np.nan).dropna()
         if len(vals) >= 1:
-            summary.append({
-                "Tag": tag,
-                "n": len(vals),
-                "mean": float(vals.mean()),
-                "var": float(vals.var(ddof=1)) if len(vals) > 1 else np.nan,
-            })
+            m_val = float(vals.mean())
+            v_val = float(vals.var(ddof=1)) if len(vals) > 1 else np.nan
+            if np.isfinite(m_val):
+                summary.append({
+                    "Tag": tag,
+                    "n": len(vals),
+                    "mean": m_val,
+                    "var": v_val if (pd.notnull(v_val) and np.isfinite(v_val)) else np.nan,
+                })
     s_df = pd.DataFrame(summary)
     if s_df.empty:
-        return {}, 0.0, 0.001
+        return {}, 0.02, 0.0004
 
-    mature = s_df[s_df["n"] >= 10]
-    ref = mature if len(mature) >= 5 else s_df
+    mature = s_df[(s_df["n"] >= 10) & (s_df["mean"].between(-0.4, 0.4))]
+    ref = mature if len(mature) >= 5 else s_df[s_df["mean"].between(-0.5, 0.5)]
+    if ref.empty:
+        ref = s_df
 
     mu0 = float(np.average(ref["mean"], weights=ref["n"]))
-    tau2 = max(float(ref["mean"].var(ddof=1)) if len(ref) > 1 else 0.0004, 1e-5)
-    pooled_sigma2 = float(ref["var"].dropna().median()) if not ref["var"].dropna().empty else 0.0025
-    pooled_sigma2 = max(pooled_sigma2, 1e-5)
+    mu0 = float(np.clip(mu0, -0.25, 0.25)) if np.isfinite(mu0) else 0.02
+
+    raw_tau2 = float(ref["mean"].var(ddof=1)) if len(ref) > 1 else 0.0004
+    tau2 = float(np.clip(raw_tau2, 1e-5, 0.05)) if np.isfinite(raw_tau2) else 0.0004
+
+    valid_vars = ref["var"].dropna()
+    valid_vars = valid_vars[np.isfinite(valid_vars) & (valid_vars > 0)]
+    pooled_sigma2 = float(valid_vars.median()) if not valid_vars.empty else 0.0025
+    pooled_sigma2 = float(np.clip(pooled_sigma2, 1e-5, 0.25))
 
     shrunk_map = {}
     for _, r in s_df.iterrows():
         n_i = r["n"]
-        sig2_i = r["var"] if (pd.notnull(r["var"]) and n_i >= 5 and r["var"] > 1e-6) else pooled_sigma2
+        sig2_i = (
+            float(r["var"])
+            if (pd.notnull(r["var"]) and np.isfinite(r["var"]) and n_i >= 5 and r["var"] > 1e-6)
+            else pooled_sigma2
+        )
         prec_prior = 1.0 / tau2
         prec_data = n_i / sig2_i
         post_mu = (prec_prior * mu0 + prec_data * r["mean"]) / (prec_prior + prec_data)
+        post_mu = float(np.clip(post_mu, -0.95, 2.0))
         shrunk_map[r["Tag"]] = (np.expm1(post_mu)) * 100.0
     return shrunk_map, mu0, tau2
 
@@ -356,7 +378,7 @@ def fit_empirical_beta_prior(df_all, exclude_tag=None, threshold=0.0):
     for tag, grp in df_all.groupby("country"):
         if tag == exclude_tag:
             continue
-        g = grp["gdpGrowth"].dropna()
+        g = grp["gdpGrowth"].replace([np.inf, -np.inf], np.nan).dropna()
         if len(g) >= 15:
             rates.append(float((g < threshold).mean()))
     if len(rates) < 4:
@@ -364,7 +386,7 @@ def fit_empirical_beta_prior(df_all, exclude_tag=None, threshold=0.0):
     m = float(np.clip(np.mean(rates), 0.02, 0.98))
     v = float(np.var(rates, ddof=1))
     max_v = m * (1.0 - m) * 0.85
-    if v <= 1e-6 or v >= max_v:
+    if not np.isfinite(v) or v <= 1e-6 or v >= max_v:
         return round(m * 10.0, 2), round((1.0 - m) * 10.0, 2)
     common = (m * (1.0 - m) / v) - 1.0
     a = max(0.5, min(50.0, m * common))
@@ -373,7 +395,12 @@ def fit_empirical_beta_prior(df_all, exclude_tag=None, threshold=0.0):
 
 
 def nig_posterior(x, mu0, kappa0, alpha0, beta0):
-    """Exact Normal-Inverse-Gamma conjugate update for unknown mean & variance."""
+    """Exact Normal-Inverse-Gamma conjugate update with strict finiteness guards."""
+    mu0 = float(mu0) if np.isfinite(mu0) else 0.02
+    kappa0 = max(1e-3, float(kappa0) if np.isfinite(kappa0) else 1.0)
+    alpha0 = max(1.01, float(alpha0) if np.isfinite(alpha0) else 2.5)
+    beta0 = max(1e-6, float(beta0) if np.isfinite(beta0) else 0.0025)
+
     x_arr = np.asarray(x, dtype=float)
     x_arr = x_arr[np.isfinite(x_arr)]
     n = len(x_arr)
@@ -384,7 +411,7 @@ def nig_posterior(x, mu0, kappa0, alpha0, beta0):
     kappa_n = kappa0 + n
     mu_n = (kappa0 * mu0 + n * x_bar) / kappa_n
     alpha_n = alpha0 + 0.5 * n
-    beta_n = beta0 + 0.5 * ssd + (kappa0 * n * (x_bar - mu0) ** 2) / (2.0 * kappa_n)
+    beta_n = max(1e-6, beta0 + 0.5 * ssd + (kappa0 * n * (x_bar - mu0) ** 2) / (2.0 * kappa_n))
     return mu_n, kappa_n, alpha_n, beta_n, n, x_bar, (np.sqrt(ssd / (n - 1)) if n > 1 else np.nan)
 
 
@@ -418,7 +445,7 @@ def analytical_mode(kind, p1, p2):
 
 
 def get_perf_stats(series):
-    g = series.dropna()
+    g = series.replace([np.inf, -np.inf], np.nan).dropna()
     if g.empty:
         return ["N/A"] * 5
     gm = stats.gmean(1.0 + g) - 1.0 if (1.0 + g > 0).all() else np.nan
@@ -635,8 +662,8 @@ def render_comparison_suite(d1, d2, n1, n2, short1, short2, start_yr, end_yr, ma
 
         km1, km2, km3, km4 = st.columns(4)
         km1.metric("Final Productivity Ratio", f"{final_r:.1%}", f"{net_spread:+.1f} pp")
-        km2.metric(f"Bayesian P({short1} Outgrows {short2})", f"{p_outgrow:.1%}", f"95% CI [{ci_lo:.0%}, {ci_hi:.0%}]")
-        km3.metric("Outperformance Years", f"{wins} / {n_obs}", f"{wins/n_obs:.0%} raw")
+        km2.metric(f"Bayesian P({short1} Outgrows {short2})", f"{p_outgrow:.1%}", f"95% CI [{ci_lo:.0%}, {ci_hi:.0%}]", delta_color="off")
+        km3.metric("Outperformance Years", f"{wins} / {n_obs}", f"{wins/n_obs:.0%} raw share", delta_color="off")
         km4.metric("Implied Parity Horizon", parity_str)
 
         fig_conv = go.Figure()
@@ -891,55 +918,11 @@ with tab1:
             plot_multitrace("population", "Population Indexed", "Indexed Population (100 = Base Year)", is_indexed=True)
 
         st.divider()
-        st.subheader("Global Hegemony & Market Concentration")
-        world_gdp = df_t1.groupby("year")["gdp"].sum().rename("world_gdp")
-        share_df = df_t1.merge(world_gdp, on="year")
-        share_df["gdp_share"] = share_df["gdp"] / share_df["world_gdp"].replace(0, np.nan)
-        hhi_series = share_df.groupby("year")["gdp_share"].apply(lambda s: float(np.sum((s.dropna() * 100.0) ** 2)))
-
-        ch1, ch2 = st.columns(2)
-        with ch1:
-            fig_sh = go.Figure()
-            for i, tag in enumerate(selected_tags):
-                c_sh = share_df[share_df["country"] == tag].sort_values("year")
-                if c_sh.empty:
-                    continue
-                color = "#2E86AB" if tag == played_sigla_t1 else PALETTE[i % len(PALETTE)]
-                tname = f"{'⭐ ' if tag == played_sigla_t1 else ''}{country_pretty(tag)} ({tag})"
-                fig_sh.add_trace(go.Scatter(
-                    x=c_sh["year"], y=c_sh["gdp_share"], mode="lines", name=tname,
-                    line=dict(color=color, width=3.0 if tag == played_sigla_t1 else 1.8),
-                    hovertemplate=f"<b>{tname}</b>: %{{y:.2%}}<extra></extra>",
-                ))
-            fig_sh.update_layout(
-                title=dict(text=f"Share of Global GDP ({g_start}-{g_end})", font=dict(size=17), x=0.5, xanchor="center"),
-                xaxis=dict(title="Year", showgrid=True, gridcolor="rgba(128,128,128,0.2)"),
-                yaxis=dict(title="% of World GDP", tickformat=".1%", showgrid=True, gridcolor="rgba(128,128,128,0.2)"),
-                hovermode="x unified", height=390, margin=dict(t=60, b=20, l=10, r=10),
-            )
-            st.plotly_chart(fig_sh, **PLOT_STRETCH)
-        with ch2:
-            fig_hhi = go.Figure(go.Scatter(
-                x=hhi_series.index, y=hhi_series.values, mode="lines+markers",
-                name="Global GDP HHI", line=dict(color="#9B5DE5", width=2.5), marker=dict(size=4),
-                hovertemplate="<b>Global HHI</b>: %{y:,.0f}<extra></extra>",
-            ))
-            fig_hhi.add_hline(y=1500, line_dash="dot", line_color="#F4A261", annotation_text="Moderate Concentration (1500)")
-            fig_hhi.add_hline(y=2500, line_dash="dot", line_color="#D62828", annotation_text="Hegemonic Concentration (2500)")
-            fig_hhi.update_layout(
-                title=dict(text="Global Economic Concentration (HHI: 0–10,000)", font=dict(size=17), x=0.5, xanchor="center"),
-                xaxis=dict(title="Year", showgrid=True, gridcolor="rgba(128,128,128,0.2)"),
-                yaxis=dict(title="HHI Score", showgrid=True, gridcolor="rgba(128,128,128,0.2)"),
-                hovermode="x unified", height=390, margin=dict(t=60, b=20, l=10, r=10),
-            )
-            st.plotly_chart(fig_hhi, **PLOT_STRETCH)
-
-        st.divider()
         st.subheader("Global Dataset Master Summary (with Empirical Bayes Shrinkage)")
         shrunk_cagr_map, global_mu0, _ = empirical_bayes_cagr(df_t1, col="logGdpGrowth")
         st.caption(
-            f"💡 **Bayes Shrunk CAGR** uses Normal–Normal Empirical Bayes shrinkage toward the global cross-sectional prior "
-            f"(**{np.expm1(global_mu0)*100:.2f}%**). Long-lived empires stay nearly identical to raw CAGR, while short-lived lucky minors shrink toward the global mean."
+            f"💡 **Bayes Shrunk CAGR** applies Normal–Normal Empirical Bayes shrinkage toward the cross-sectional prior "
+            f"(**{np.expm1(global_mu0)*100:.2f}%**). Long-lived empires stay nearly identical to raw CAGR, while short-lived lucky minors shrink toward the baseline."
         )
 
         master_records = []
@@ -1050,10 +1033,10 @@ with tab2:
         max_dd_val = float(p_df_dd["drawdown"].min()) if not p_df_dd.empty else 0.0
 
         k1, k2, k3, k4 = st.columns(4)
-        k1.metric("Final GDP", f"£{p_df['gdp'].iloc[-1]:,.2f}M", f"{gdp_cagr_kpi:.2%} CAGR" if pd.notnull(gdp_cagr_kpi) else None)
-        k2.metric("Final GDP per Capita", f"£{p_df['gdpc'].iloc[-1]:,.2f}", f"{s_int_kpi:.0%} Intensive Growth")
+        k1.metric("Final GDP", f"£{p_df['gdp'].iloc[-1]:,.2f}M", f"{gdp_cagr_kpi:.2%} CAGR" if pd.notnull(gdp_cagr_kpi) else None, delta_color="off")
+        k2.metric("Final GDP per Capita", f"£{p_df['gdpc'].iloc[-1]:,.2f}", f"{s_int_kpi:.0%} Intensive Growth", delta_color="off")
         k3.metric("Final Standard of Living", f"{p_df['sol'].iloc[-1]:.2f}", f"{sol_delta:+.2f} since {start_year}")
-        k4.metric(f"Crises (≥{default_crisis_thresh:.1%} drop)", f"{len(crises_df)}", f"Max DD: {max_dd_val:.1%}", delta_color="inverse")
+        k4.metric(f"Crises (≥{default_crisis_thresh:.1%} drop)", f"{len(crises_df)}", f"Max DD: {max_dd_val:.1%}", delta_color="off")
 
         def plot_metric(y_col, title, y_title, color, is_pct=False):
             fig = go.Figure()
@@ -1366,25 +1349,52 @@ with tab4:
             if not d1_m.empty and not d2_m.empty:
                 g1_r = d1_m["gdpGrowth"].dropna()
                 g2_r = d2_m["gdpGrowth"].dropna()
-                if len(g1_r) >= 2 and len(g2_r) >= 2:
+                lg1 = d1_m["logGdpGrowth"].dropna()
+                lg2 = d2_m["logGdpGrowth"].dropna()
+                if len(g1_r) >= 2 and len(g2_r) >= 2 and len(lg1) >= 2 and len(lg2) >= 2:
                     k1, n1_c = int((g1_r < 0).sum()), len(g1_r)
                     k2, n2_c = int((g2_r < 0).sum()), len(g2_r)
                     b_r1 = stats.beta(1 + k1, 1 + n1_c - k1)
-                    b_seq = stats.beta(1 + k1 + k2, 1 + (n1_c - k1) + (n2_c - k2))
+                    b_r2 = stats.beta(1 + k2, 1 + n2_c - k2)
 
-                    mu1, kp1, al1, bt1, _, _, _ = nig_posterior(d1_m["logGdpGrowth"].dropna(), 0.03, 0.5, 2.0, 0.002)
-                    mu2, kp2, al2, bt2, _, _, _ = nig_posterior(d2_m["logGdpGrowth"].dropna(), 0.03, 0.5, 2.0, 0.002)
+                    mu1, kp1, al1, bt1, _, _, _ = nig_posterior(lg1, 0.03, 0.5, 2.0, 0.002)
+                    mu2, kp2, al2, bt2, _, _, _ = nig_posterior(lg2, 0.03, 0.5, 2.0, 0.002)
                     rng = np.random.default_rng(42)
                     s1 = stats.t.rvs(df=2 * al1, loc=mu1, scale=np.sqrt(bt1 / (al1 * kp1)), size=10000, random_state=rng)
                     s2 = stats.t.rvs(df=2 * al2, loc=mu2, scale=np.sqrt(bt2 / (al2 * kp2)), size=10000, random_state=rng)
                     p_r1_beats_r2 = float(np.mean(s1 > s2))
 
+                    r1_risk_draws = b_r1.rvs(size=10000, random_state=rng)
+                    r2_risk_draws = b_r2.rvs(size=10000, random_state=rng)
+                    p_r1_more_stable = float(np.mean(r1_risk_draws < r2_risk_draws))
+
                     with st.container(border=True):
-                        st.markdown("##### 🎲 Bayesian Cross-Campaign Evidence Summary")
-                        sq1, sq2, sq3 = st.columns(3)
-                        sq1.metric("P(Run 1 Structural Growth > Run 2)", f"{p_r1_beats_r2:.1%}", "NIG Posterior Comparison")
-                        sq2.metric("Run 1 Recession Risk (Posterior)", f"{b_r1.mean():.1%}", f"{k1}/{n1_c} yrs < 0%")
-                        sq3.metric("Pooled Sequential Risk (R1 → R2)", f"{b_seq.mean():.1%}", f"95% CI [{b_seq.ppf(0.025):.1%}, {b_seq.ppf(0.975):.1%}]")
+                        st.markdown(f"##### 🎲 Head-to-Head Bayesian Comparison: R1 ({meta_tag1}) vs R2 ({meta_tag2})")
+                        sq1, sq2, sq3, sq4 = st.columns(4)
+                        sq1.metric(
+                            f"P(R1 {meta_tag1} Growth > R2 {meta_tag2})",
+                            f"{p_r1_beats_r2:.1%}",
+                            "NIG Structural Mean",
+                            delta_color="off",
+                        )
+                        sq2.metric(
+                            f"R1 ({meta_tag1}) Recession Risk",
+                            f"{b_r1.mean():.1%}",
+                            f"{k1}/{n1_c} yrs | 95% CI [{b_r1.ppf(0.025):.0%}, {b_r1.ppf(0.975):.0%}]",
+                            delta_color="off",
+                        )
+                        sq3.metric(
+                            f"R2 ({meta_tag2}) Recession Risk",
+                            f"{b_r2.mean():.1%}",
+                            f"{k2}/{n2_c} yrs | 95% CI [{b_r2.ppf(0.025):.0%}, {b_r2.ppf(0.975):.0%}]",
+                            delta_color="off",
+                        )
+                        sq4.metric(
+                            f"P(R1 {meta_tag1} More Stable)",
+                            f"{p_r1_more_stable:.1%}",
+                            "Lower Recession Risk",
+                            delta_color="off",
+                        )
 
                 n1_m = f"Run 1: {country_pretty(meta_tag1)} ({meta_tag1})"
                 n2_m = f"Run 2: {country_pretty(meta_tag2)} ({meta_tag2})"
@@ -1530,10 +1540,10 @@ with tab5:
             map_pos = analytical_mode("beta", a_post, b_post)
 
             m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Observed Data", f"{k_events} / {n_trials} yrs", f"{k_events/n_trials:.1%} raw rate")
-            m2.metric("Posterior Mean E[θ]", f"{d_pos.mean():.2%}", f"Prior: {d_pri.mean():.2%}")
-            m3.metric(f"{int(ci_lvl_bb*100)}% Credible Interval", f"[{ci_lo:.1%}, {ci_hi:.1%}]", f"MAP: {map_pos:.1%}" if pd.notnull(map_pos) else None)
-            m4.metric("Predictive P(Next Year)", f"{pred_next:.2%}", "Posterior Predictive")
+            m1.metric("Observed Data", f"{k_events} / {n_trials} yrs", f"{k_events/n_trials:.1%} raw rate", delta_color="off")
+            m2.metric("Posterior Mean E[θ]", f"{d_pos.mean():.2%}", f"Prior: {d_pri.mean():.2%}", delta_color="off")
+            m3.metric(f"{int(ci_lvl_bb*100)}% Credible Interval", f"[{ci_lo:.1%}, {ci_hi:.1%}]", f"MAP: {map_pos:.1%}" if pd.notnull(map_pos) else None, delta_color="off")
+            m4.metric("Predictive P(Next Year)", f"{pred_next:.2%}", "Posterior Predictive", delta_color="off")
 
             col_tbl, col_plt = st.columns([1.0, 1.45])
             with col_tbl:
@@ -1595,10 +1605,10 @@ with tab5:
         p_two_plus = float(max(0.0, 1.0 - pred_pmf[0] - pred_pmf[1]))
 
         gm1, gm2, gm3, gm4 = st.columns(4)
-        gm1.metric("Observed Crises", f"{n_crises} in {decades_obs:.1f} dec.", f"{n_crises/decades_obs:.2f} / decade raw")
-        gm2.metric("Posterior Rate E[λ]", f"{d_gp_pos.mean():.2f} / dec.", f"Prior: {d_gp_pri.mean():.2f}")
-        gm3.metric(f"P(0 Crises in Next {gp_fut:g} Dec.)", f"{p_zero:.1%}", "Exact NegBin Predictive")
-        gm4.metric(f"P(≥2 Crises in Next {gp_fut:g} Dec.)", f"{p_two_plus:.1%}", f"{int(ci_lvl_gp*100)}% CI [{gp_lo:.2f}, {gp_hi:.2f}]")
+        gm1.metric("Observed Crises", f"{n_crises} in {decades_obs:.1f} dec.", f"{n_crises/decades_obs:.2f} / decade raw", delta_color="off")
+        gm2.metric("Posterior Rate E[λ]", f"{d_gp_pos.mean():.2f} / dec.", f"Prior: {d_gp_pri.mean():.2f}", delta_color="off")
+        gm3.metric(f"P(0 Crises in Next {gp_fut:g} Dec.)", f"{p_zero:.1%}", "Exact NegBin Predictive", delta_color="off")
+        gm4.metric(f"P(≥2 Crises in Next {gp_fut:g} Dec.)", f"{p_two_plus:.1%}", f"{int(ci_lvl_gp*100)}% CI [{gp_lo:.2f}, {gp_hi:.2f}]", delta_color="off")
 
         cgp_l, cgp_r = st.columns(2)
         with cgp_l:
@@ -1663,10 +1673,10 @@ with tab5:
             exp_dur_pred = (b_ge_post / (a_ge_post - 1.0)) if a_ge_post > 1.0 else np.nan
 
             em1, em2, em3, em4 = st.columns(4)
-            em1.metric("Observed Episodes", f"{n_dur}", f"Sample Mean: {np.mean(durations):.2f} yrs")
-            em2.metric("Posterior Hazard Rate E[λ]", f"{d_ge_pos.mean():.3f} / yr", f"95% CI [{ge_lo:.3f}, {ge_hi:.3f}]")
-            em3.metric("Predictive Expected Duration", f"{exp_dur_pred:.2f} yrs" if pd.notnull(exp_dur_pred) else "∞", "Lomax Predictive Mean")
-            em4.metric(f"P(Duration ≤ {ge_horizon} yrs)", f"{p_within_T:.1%}", "Exact Posterior Predictive")
+            em1.metric("Observed Episodes", f"{n_dur}", f"Sample Mean: {np.mean(durations):.2f} yrs", delta_color="off")
+            em2.metric("Posterior Hazard Rate E[λ]", f"{d_ge_pos.mean():.3f} / yr", f"95% CI [{ge_lo:.3f}, {ge_hi:.3f}]", delta_color="off")
+            em3.metric("Predictive Expected Duration", f"{exp_dur_pred:.2f} yrs" if pd.notnull(exp_dur_pred) else "∞", "Lomax Predictive Mean", delta_color="off")
+            em4.metric(f"P(Duration ≤ {ge_horizon} yrs)", f"{p_within_T:.1%}", "Exact Posterior Predictive", delta_color="off")
 
             cge1, cge2 = st.columns(2)
             with cge1:
@@ -1711,7 +1721,9 @@ with tab5:
 
         if nig_prior_src == "Global Cross-Sectional Prior":
             _, g_mu0, g_tau2 = empirical_bayes_cagr(df_t5, col=col_log)
-            mu0, kappa0, alpha0, beta0 = g_mu0, 2.0, 3.0, max(g_tau2 * 3.0, 0.0025)
+            mu0 = g_mu0 if np.isfinite(g_mu0) else 0.02
+            kappa0, alpha0 = 2.0, 3.0
+            beta0 = max(g_tau2 * 3.0, 0.0025) if np.isfinite(g_tau2) else 0.0025
         else:
             cn1, cn2, cn3, cn4 = st.columns(4)
             mu0 = cn1.number_input("Prior Mean μ₀ (%):", value=2.5, step=0.5, key="t5_nig_mu0") / 100.0
@@ -1719,37 +1731,38 @@ with tab5:
             alpha0 = cn3.number_input("Prior α₀ (shape):", min_value=1.5, value=2.5, step=0.5, key="t5_nig_alpha0")
             beta0 = cn4.number_input("Prior β₀ (scale):", min_value=0.0001, value=0.0025, step=0.0005, format="%.4f", key="t5_nig_beta0")
 
-        x_obs = df_b5[col_log].dropna().values
-        if len(x_obs) < 3:
-            st.warning("Need at least 3 annual growth observations for Normal–Inverse-Gamma inference.")
+        x_obs = df_b5[col_log].replace([np.inf, -np.inf], np.nan).dropna().values
+        valid_lvl = df_b5[col_lvl].replace([np.inf, -np.inf], np.nan).dropna()
+        if len(x_obs) < 3 or valid_lvl.empty or valid_lvl.iloc[-1] <= 0:
+            st.warning("Need at least 3 finite annual growth observations and positive final output for Normal–Inverse-Gamma inference.")
         else:
             mu_n, kp_n, al_n, bt_n, n_g, x_bar, s_sample = nig_posterior(x_obs, mu0, kappa0, alpha0, beta0)
-            df_t_post = 2.0 * al_n
-            scale_mu_post = np.sqrt(bt_n / (al_n * kp_n))
-            scale_mu_pri = np.sqrt(beta0 / (alpha0 * kappa0))
+            df_t_post = max(2.0, 2.0 * al_n)
+            scale_mu_post = max(1e-5, float(np.sqrt(bt_n / (al_n * kp_n))))
+            scale_mu_pri = max(1e-5, float(np.sqrt(beta0 / (alpha0 * kappa0))))
 
-            d_mu_pri = stats.t(df=2.0 * alpha0, loc=mu0, scale=scale_mu_pri)
+            d_mu_pri = stats.t(df=max(2.0, 2.0 * alpha0), loc=mu0, scale=scale_mu_pri)
             d_mu_pos = stats.t(df=df_t_post, loc=mu_n, scale=scale_mu_post)
             tail_n = (1.0 - nig_ci) / 2.0
             mu_lo, mu_hi = float(d_mu_pos.ppf(tail_n)), float(d_mu_pos.ppf(1.0 - tail_n))
             p_pos_growth = float(d_mu_pos.sf(0.0))
 
             nm1, nm2, nm3, nm4 = st.columns(4)
-            nm1.metric("Raw Sample Mean", f"{np.expm1(x_bar):.2%}", f"n = {n_g} yrs")
-            nm2.metric("Bayesian Posterior Mean", f"{np.expm1(mu_n):.2%}", f"Prior: {np.expm1(mu0):.2%}")
+            nm1.metric("Raw Sample Mean", f"{np.expm1(x_bar):.2%}", f"n = {n_g} yrs", delta_color="off")
+            nm2.metric("Bayesian Posterior Mean", f"{np.expm1(mu_n):.2%}", f"Prior: {np.expm1(mu0):.2%}", delta_color="off")
             nm3.metric(f"{int(nig_ci*100)}% CI for True Growth", f"[{np.expm1(mu_lo):.2%}, {np.expm1(mu_hi):.2%}]")
-            nm4.metric("P(Structural Growth > 0%)", f"{p_pos_growth:.1%}", f"Post. Vol σ ≈ {np.sqrt(bt_n / max(al_n - 1, 0.5)):.2%}")
+            nm4.metric("P(Structural Growth > 0%)", f"{p_pos_growth:.1%}", f"Post. Vol σ ≈ {np.sqrt(bt_n / max(al_n - 1.0, 0.5)):.2%}", delta_color="off")
 
             rng = np.random.default_rng(1836)
             n_sims = 2000
-            sig2_draws = stats.invgamma.rvs(a=al_n, scale=bt_n, size=n_sims, random_state=rng)
-            sig_draws = np.sqrt(sig2_draws)
+            sig2_draws = stats.invgamma.rvs(a=max(1.01, float(al_n)), scale=max(1e-6, float(bt_n)), size=n_sims, random_state=rng)
+            sig_draws = np.sqrt(np.clip(sig2_draws, 1e-8, 4.0))
             mu_draws = rng.normal(loc=mu_n, scale=sig_draws / np.sqrt(kp_n))
             shocks = rng.normal(loc=mu_draws[:, None], scale=sig_draws[:, None], size=(n_sims, int(nig_horizon)))
             shocks = np.clip(shocks, -0.5, 0.5)
 
-            last_yr = int(df_b5["year"].iloc[-1])
-            last_val = float(df_b5[col_lvl].iloc[-1])
+            last_yr = int(df_b5.loc[valid_lvl.index[-1], "year"])
+            last_val = float(valid_lvl.iloc[-1])
             fut_years = np.arange(last_yr, last_yr + int(nig_horizon) + 1)
             cum_growth = np.hstack([np.ones((n_sims, 1)), np.exp(np.cumsum(shocks, axis=1))])
             paths = last_val * cum_growth
