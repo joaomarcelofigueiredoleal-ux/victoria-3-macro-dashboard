@@ -390,7 +390,7 @@ def fit_and_simulate_rw_nig(x_obs, last_val, horizon, mu0, decay=1.0, n_sims=200
 
 
 def fit_and_simulate_bayesian_arp(x_obs, last_val, horizon, p_lags, mu0, decay=1.0, n_sims=2000, seed=1836):
-    """Level 2: Conjugate Bayesian AR(p) on log-growth with Minnesota-style shrinkage & decay."""
+    """Level 2: Conjugate Bayesian AR(p) with proper variance-scaled Minnesota prior."""
     g = np.asarray(x_obs, dtype=float)
     g = g[np.isfinite(g)]
     n = len(g)
@@ -399,8 +399,7 @@ def fit_and_simulate_bayesian_arp(x_obs, last_val, horizon, p_lags, mu0, decay=1
 
     rows_x, rows_y = [], []
     for t in range(p_lags, n):
-        lags = [g[t - k] for k in range(1, p_lags + 1)]
-        rows_x.append([1.0] + lags)
+        rows_x.append([1.0] + [g[t - k] for k in range(1, p_lags + 1)])
         rows_y.append(g[t])
     X = np.asarray(rows_x, dtype=float)
     y = np.asarray(rows_y, dtype=float)
@@ -411,12 +410,15 @@ def fit_and_simulate_bayesian_arp(x_obs, last_val, horizon, p_lags, mu0, decay=1
     Xw = X * sw[:, None]
     yw = y * sw
 
-    # Conjugate NIG regression prior: intercept centered at mu0, AR lags shrunk toward 0
+    # Minnesota-scaled prior: Var(phi_k | sigma^2) = sigma^2 * V0_kk ≈ (0.5 / k)^2
+    s2_g = max(float(np.var(g, ddof=1)), 1e-5)
     k_dim = 1 + p_lags
     m0 = np.zeros(k_dim)
     m0[0] = mu0
-    v0_inv = np.diag([1.0 / 0.25] + [1.0 / (0.15 / (lag ** 2)) for lag in range(1, p_lags + 1)])
-    alpha0, beta0 = 2.5, 0.0025
+    v0_diag = [10.0] + [((0.5 / lag) ** 2) / s2_g for lag in range(1, p_lags + 1)]
+    v0_inv = np.diag(1.0 / np.asarray(v0_diag, dtype=float))
+    alpha0 = 2.5
+    beta0 = max(1e-6, (alpha0 - 1.0) * s2_g * 0.5)
 
     vn_inv = v0_inv + Xw.T @ Xw
     Vn = np.linalg.inv(vn_inv)
@@ -425,7 +427,6 @@ def fit_and_simulate_bayesian_arp(x_obs, last_val, horizon, p_lags, mu0, decay=1
     resid = yw - Xw @ mn
     beta_n = max(1e-6, beta0 + 0.5 * float(resid @ resid + (mn - m0) @ v0_inv @ (mn - m0)))
 
-    # Posterior draws
     rng = np.random.default_rng(seed)
     L_V = safe_cholesky(Vn)
     sig2 = stats.invgamma.rvs(a=max(1.01, alpha_n), scale=beta_n, size=n_sims, random_state=rng)
@@ -433,7 +434,6 @@ def fit_and_simulate_bayesian_arp(x_obs, last_val, horizon, p_lags, mu0, decay=1
     Z = rng.normal(size=(n_sims, k_dim))
     beta_draws = mn[None, :] + (Z @ L_V.T) * sig[:, None]
 
-    # Enforce stationarity on simulated AR roots so explosive tails don't break levels
     phi_draws = beta_draws[:, 1:]
     sum_abs_phi = np.sum(np.abs(phi_draws), axis=1)
     explosive = sum_abs_phi >= 0.95
@@ -441,13 +441,11 @@ def fit_and_simulate_bayesian_arp(x_obs, last_val, horizon, p_lags, mu0, decay=1
         phi_draws[explosive] *= (0.92 / sum_abs_phi[explosive])[:, None]
     alpha_draws = beta_draws[:, 0]
 
-    # Forward simulation starting from the last p_lags realized growth rates
-    hist_lags = np.tile(g[-p_lags:][::-1], (n_sims, 1))  # col 0 = g_{T}, col 1 = g_{T-1}
+    hist_lags = np.tile(g[-p_lags:][::-1], (n_sims, 1))
     sim_g = np.zeros((n_sims, horizon))
     eps = rng.normal(size=(n_sims, horizon)) * sig[:, None]
     for h in range(horizon):
-        g_next = alpha_draws + np.sum(phi_draws * hist_lags, axis=1) + eps[:, h]
-        g_next = np.clip(g_next, -0.45, 0.45)
+        g_next = np.clip(alpha_draws + np.sum(phi_draws * hist_lags, axis=1) + eps[:, h], -0.45, 0.45)
         sim_g[:, h] = g_next
         if p_lags > 1:
             hist_lags[:, 1:] = hist_lags[:, :-1]
@@ -469,16 +467,16 @@ def fit_and_simulate_bayesian_arp(x_obs, last_val, horizon, p_lags, mu0, decay=1
 def fit_and_simulate_bvar1(df_train, horizon, decay=1.0, n_sims=1500, seed=1836):
     """
     Level 3: Joint Conjugate Bayesian VAR(1) on [logGdpcGrowth, logPopGrowth, logSolGrowth].
-    Simulates correlated shocks via Matrix Normal-Inverse-Wishart and derives Total GDP = GDP/c * Pop.
+    Uses proper variance-scaled Minnesota Matrix Normal-Inverse-Wishart prior (Kadiyala-Karlsson).
     """
     cols = ["logGdpcGrowth", "logPopGrowth", "logSolGrowth"]
     sub = df_train[["year", "gdpc", "population", "sol", "gdp"] + cols].replace([np.inf, -np.inf], np.nan).dropna()
     if len(sub) < 7:
         return None
 
-    Y_all = sub[cols].values  # shape (N, 3)
-    Y = Y_all[1:]             # t = 1..N-1
-    X = np.hstack([np.ones((len(Y), 1)), Y_all[:-1]])  # [1, y_{t-1}] shape (T, 4)
+    Y_all = sub[cols].values
+    Y = Y_all[1:]
+    X = np.hstack([np.ones((len(Y), 1)), Y_all[:-1]])
     T, m_vars = Y.shape
     k_dim = X.shape[1]
 
@@ -488,12 +486,16 @@ def fit_and_simulate_bvar1(df_train, horizon, decay=1.0, n_sims=1500, seed=1836)
     Xw = X * sw[:, None]
     Yw = Y * sw[:, None]
 
-    # Minnesota-style conjugate Matrix Normal-Inverse-Wishart prior
+    # Variance-scaled Minnesota prior: V0_jj = (lambda_mn^2) / s_j^2 so prior std on own-lags ≈ 0.50
+    s2_vars = np.maximum(np.var(Y, axis=0, ddof=1), 1e-5)
+    lam_mn = 0.50
     B0 = np.zeros((k_dim, m_vars))
     B0[0, :] = [0.015, 0.010, 0.008]
-    V0_inv = np.diag([1.0 / 0.25, 1.0 / 0.15, 1.0 / 0.15, 1.0 / 0.15])
-    nu0 = 6.0
-    S0 = (nu0 - m_vars - 1.0) * np.diag([0.0025, 0.0004, 0.0008])
+    v0_diag = np.concatenate([[10.0], (lam_mn ** 2) / s2_vars])
+    V0_inv = np.diag(1.0 / v0_diag)
+
+    nu0 = float(m_vars + 3)
+    S0 = (nu0 - m_vars - 1.0) * np.diag(s2_vars) * 0.5
 
     Vn_inv = V0_inv + Xw.T @ Xw
     Vn = np.linalg.inv(Vn_inv)
@@ -511,9 +513,7 @@ def fit_and_simulate_bvar1(df_train, horizon, decay=1.0, n_sims=1500, seed=1836)
     L_V = safe_cholesky(Vn)
     y_last = Y_all[-1].copy()
 
-    gdpc0 = float(sub["gdpc"].iloc[-1])
-    pop0 = float(sub["population"].iloc[-1])
-    sol0 = float(sub["sol"].iloc[-1])
+    gdpc0, pop0, sol0 = float(sub["gdpc"].iloc[-1]), float(sub["population"].iloc[-1]), float(sub["sol"].iloc[-1])
 
     sim_gdpc = np.zeros((n_sims, horizon + 1))
     sim_pop = np.zeros((n_sims, horizon + 1))
@@ -529,9 +529,8 @@ def fit_and_simulate_bvar1(df_train, horizon, decay=1.0, n_sims=1500, seed=1836)
         L_S = safe_cholesky(Sig_s)
         B_s = Bn + L_V @ rng.normal(size=(k_dim, m_vars)) @ L_S.T
         c_s = B_s[0, :]
-        A_s = B_s[1:, :].T  # y_t = c + A y_{t-1} + eps
+        A_s = B_s[1:, :].T
 
-        # Stationarity guard via spectral radius
         eig_max = float(np.max(np.abs(np.linalg.eigvals(A_s))))
         if eig_max >= 0.96:
             A_s *= (0.93 / eig_max)
@@ -546,10 +545,8 @@ def fit_and_simulate_bvar1(df_train, horizon, decay=1.0, n_sims=1500, seed=1836)
             sim_pop[s, h + 1] = pop0 * np.exp(cum[1])
             sim_sol[s, h + 1] = sol0 * np.exp(cum[2])
 
-    sim_gdp = sim_gdpc * sim_pop  # Exact macroeconomic identity: GDP = GDP/c * Population
-
     return {
-        "paths_gdp": sim_gdp, "paths_gdpc": sim_gdpc, "paths_pop": sim_pop, "paths_sol": sim_sol,
+        "paths_gdp": sim_gdpc * sim_pop, "paths_gdpc": sim_gdpc, "paths_pop": sim_pop, "paths_sol": sim_sol,
         "Bn": Bn, "A1": Bn[1:, :].T, "c": Bn[0, :], "Sigma_mean": Sigma_post_mean,
         "corr_mat": corr_mat, "n_eff": n_eff, "last_year": int(sub["year"].iloc[-1]),
     }
@@ -630,13 +627,22 @@ def plot_bayesian_density_plotly(
     st.plotly_chart(fig, **PLOT_STRETCH)
 
 
-def plot_fan_chart(hist_years, hist_vals, fut_years, paths, title, y_title, actual_years=None, actual_vals=None, color_rgb="46, 134, 171"):
+def plot_fan_chart(
+    hist_years, hist_vals, fut_years, paths, title, y_title,
+    actual_years=None, actual_vals=None, color_rgb="46, 134, 171",
+    val_prefix="", val_suffix=""
+):
     q05, q25, q50, q75, q95 = np.percentile(paths, [5, 25, 50, 75, 95], axis=0)
     fig = go.Figure()
+
+    # Historical training line
     fig.add_trace(go.Scatter(
         x=hist_years, y=hist_vals, mode="lines", name="Training History",
-        line=dict(color="#1D3557", width=2.8), hovertemplate="<b>History</b>: %{y:,.2f}<extra></extra>",
+        line=dict(color="#1D3557", width=2.8),
+        hovertemplate=f"<b>History</b>: {val_prefix}%{{y:,.2f}}{val_suffix}<extra></extra>",
     ))
+
+    # Shaded polygons (visual fills + clean legend entries)
     fig.add_trace(go.Scatter(
         x=np.concatenate([fut_years, fut_years[::-1]]), y=np.concatenate([q95, q05[::-1]]),
         fill="toself", fillcolor=f"rgba({color_rgb}, 0.16)", line=dict(color="rgba(255,255,255,0)"),
@@ -647,21 +653,46 @@ def plot_fan_chart(hist_years, hist_vals, fut_years, paths, title, y_title, actu
         fill="toself", fillcolor=f"rgba({color_rgb}, 0.34)", line=dict(color="rgba(255,255,255,0)"),
         name="50% Credible Band", hoverinfo="skip",
     ))
+
+    # Exact quantile traces stacked Top -> Bottom inside the unified hover box
+    fig.add_trace(go.Scatter(
+        x=fut_years, y=q95, mode="lines", name="90% Upper", showlegend=False,
+        line=dict(color=f"rgba({color_rgb}, 0.50)", width=1.0, dash="dot"),
+        hovertemplate=f"<b>90% Upper (P95)</b>: {val_prefix}%{{y:,.2f}}{val_suffix}<extra></extra>",
+    ))
+    fig.add_trace(go.Scatter(
+        x=fut_years, y=q75, mode="lines", name="50% Upper", showlegend=False,
+        line=dict(color=f"rgba({color_rgb}, 0.80)", width=1.2),
+        hovertemplate=f"<b>50% Upper (P75)</b>: {val_prefix}%{{y:,.2f}}{val_suffix}<extra></extra>",
+    ))
     fig.add_trace(go.Scatter(
         x=fut_years, y=q50, mode="lines", name="Median Forecast",
-        line=dict(color="#E84855", width=2.5, dash="dash"), hovertemplate="<b>Median</b>: %{y:,.2f}<extra></extra>",
+        line=dict(color="#E84855", width=2.5, dash="dash"),
+        hovertemplate=f"<b>Median (P50)</b>: {val_prefix}%{{y:,.2f}}{val_suffix}<extra></extra>",
     ))
+    fig.add_trace(go.Scatter(
+        x=fut_years, y=q25, mode="lines", name="50% Lower", showlegend=False,
+        line=dict(color=f"rgba({color_rgb}, 0.80)", width=1.2),
+        hovertemplate=f"<b>50% Lower (P25)</b>: {val_prefix}%{{y:,.2f}}{val_suffix}<extra></extra>",
+    ))
+    fig.add_trace(go.Scatter(
+        x=fut_years, y=q05, mode="lines", name="90% Lower", showlegend=False,
+        line=dict(color=f"rgba({color_rgb}, 0.50)", width=1.0, dash="dot"),
+        hovertemplate=f"<b>90% Lower (P5)</b>: {val_prefix}%{{y:,.2f}}{val_suffix}<extra></extra>",
+    ))
+
     if actual_years is not None and actual_vals is not None and len(actual_years) > 0:
         fig.add_trace(go.Scatter(
             x=actual_years, y=actual_vals, mode="lines+markers", name="Realized Actual (Out-of-Sample)",
             line=dict(color="#2A9D8F", width=3.0), marker=dict(size=5),
-            hovertemplate="<b>Realized</b>: %{y:,.2f}<extra></extra>",
+            hovertemplate=f"<b>Realized</b>: {val_prefix}%{{y:,.2f}}{val_suffix}<extra></extra>",
         ))
+
     fig.update_layout(
         title=dict(text=title, font=dict(size=16), x=0.5, xanchor="center"),
         xaxis=dict(title="Year", showgrid=True, gridcolor="rgba(128,128,128,0.2)"),
         yaxis=dict(title=y_title, showgrid=True, gridcolor="rgba(128,128,128,0.2)"),
-        hovermode="x unified", height=420, updatemenus=get_scale_menu(),
+        hovermode="x unified", height=430, updatemenus=get_scale_menu(),
         margin=dict(t=85, b=35, l=15, r=15),
         legend=dict(orientation="h", yanchor="bottom", y=-0.26, xanchor="center", x=0.5),
     )
@@ -1511,8 +1542,8 @@ with tab5:
                 plot_bayesian_density_plotly(xg, d_pri.pdf(xg), d_pos.pdf(xg), ci_lo, ci_hi, ci_lvl_bb, f"Beta–Binomial Update: {event_lbl}", "Latent Annual Probability θ", f"Beta({a0:g}, {b0:g})", f"Beta({a_post:g}, {b_post:g})", is_pct_axis=True, post_mean=float(d_pos.mean()))
 
             with st.expander("📐 Formula & Intuition: Beta–Binomial Conjugate Update"):
-                st.latex(rf"\theta \sim \text{{Beta}}(a_0, b_0), \quad k \mid \theta \sim \text{{Binomial}}(n, \theta) \;\Longrightarrow\; \theta \mid k \sim \text{{Beta}}(a_0 + k,\; b_0 + n - k)")
-                st.markdown(f"Here: $\\text{{Beta}}({a0:g} + {k_events},\\; {b0:g} + {n_trials - k_events}) = \\text{{Beta}}({a_post:g},\\; {b_post:g})$. Each observed contraction adds $+1$ to $a$; each non-contraction year adds $+1$ to $b$.")
+                st.latex(r"\theta \sim \text{Beta}(a_0, b_0), \quad k \mid \theta \sim \text{Binomial}(n, \theta) \;\Longrightarrow\; \theta \mid k \sim \text{Beta}(a_0 + k,\; b_0 + n - k)")
+                st.markdown(f"Here: $\\text{{Beta}}({a0:g} + {k_events},\\; {b0:g} + {n_trials - k_events}) = \\text{{Beta}}({a_post:g},\\; {b_post:g})$.")
 
     # 5B: GAMMA-POISSON
     with bayes_sub[1]:
@@ -1549,8 +1580,8 @@ with tab5:
             st.plotly_chart(fig_nb, **PLOT_STRETCH)
 
         with st.expander("📐 Formula & Intuition: Gamma–Poisson & Negative Binomial Predictive"):
-            st.latex(r"\lambda \sim \text{Gamma}(\alpha_0, \beta_0) \;\Longrightarrow\; \lambda \mid \text{data} \sim \text{Gamma}\left(\alpha_0 + K,\; \beta_0 + T_{\text{dec}}\right), \quad \tilde{K}_{\text{next}} \sim \text{NegBin}\!\left(\alpha_n,\; p = \frac{\beta_n}{\beta_n + \Delta t}\right)")
-            st.markdown(f"Observed $K={n_crises}$ crises across $T_{{\\text{{dec}}}}={decades_obs:.1f}$ decades updates the crisis rate to $\\text{{Gamma}}({a_gp_post:g},\\; {b_gp_post:.2f})$. The bar chart integrates out uncertainty in $\\lambda$, giving a Negative Binomial forecast for the next $\\Delta t = {gp_fut:g}$ decade(s).")
+            st.latex(r"\lambda \mid \text{data} \sim \text{Gamma}\left(\alpha_0 + K,\; \beta_0 + T_{\text{dec}}\right), \quad \tilde{K}_{\text{next}} \sim \text{NegBin}\!\left(\alpha_n,\; p = \frac{\beta_n}{\beta_n + \Delta t}\right)")
+            st.markdown(f"Observed $K={n_crises}$ crises across $T_{{\\text{{dec}}}}={decades_obs:.1f}$ decades updates the crisis rate to $\\text{{Gamma}}({a_gp_post:g},\\; {b_gp_post:.2f})$.")
 
     # 5C: GAMMA-EXPONENTIAL
     with bayes_sub[2]:
@@ -1600,7 +1631,7 @@ with tab5:
 
             with st.expander("📐 Formula & Intuition: Gamma–Exponential & Lomax Predictive"):
                 st.latex(r"\lambda \mid d_1,\dots,d_n \sim \text{Gamma}\!\left(\alpha_0 + n,\; \beta_0 + \sum_{i=1}^n d_i\right), \quad P(\tilde{D} \le T \mid \text{data}) = 1 - \left(\frac{\beta_n}{\beta_n + T}\right)^{\alpha_n}")
-                st.markdown("Higher hazard rate $\\lambda$ means faster resolution (shorter recovery). Integrating over $\\lambda$ yields the Lomax (Pareto Type II) predictive curve on the right.")
+                st.markdown("Higher hazard rate $\\lambda$ means faster resolution (shorter recovery). Integrating over $\\lambda$ yields the Lomax predictive curve on the right.")
 
     # 5D: DISCRETE BAYES DIAGNOSIS
     with bayes_sub[3]:
@@ -1690,7 +1721,6 @@ with tab6:
     with f3:
         y6_start, y6_end = st.slider("Historical Training Window:", min_value=min_y6, max_value=max_y6, key="t6_slider") if min_y6 < max_y6 else (min_y6, max_y6)
 
-    # Model & Forecast Controls
     m1, m2, m3, m4 = st.columns([1.8, 0.9, 1.2, 1.2])
     fc_model = m1.selectbox(
         "Time-Series Model:",
@@ -1726,7 +1756,6 @@ with tab6:
                 },
             )
 
-    # Split Training vs Backtest Holdout
     actual_df = pd.DataFrame()
     if backtest_on:
         if len(df_era6) < 12:
@@ -1734,8 +1763,7 @@ with tab6:
             df_train6 = df_era6.copy()
             sim_horizon = fc_horizon
         else:
-            bt_min = int(df_era6["year"].iloc[7])
-            bt_max = int(df_era6["year"].iloc[-3])
+            bt_min, bt_max = int(df_era6["year"].iloc[7]), int(df_era6["year"].iloc[-3])
             default_cut = max(bt_min, min(bt_max, int(df_era6["year"].iloc[-1]) - min(15, len(df_era6) // 3)))
             if "t6_bt_cut" not in st.session_state or not (bt_min <= st.session_state["t6_bt_cut"] <= bt_max):
                 st.session_state["t6_bt_cut"] = default_cut
@@ -1760,9 +1788,6 @@ with tab6:
         act_pop = actual_df["population"].values if not actual_df.empty else None
         act_sol = actual_df["sol"].values if not actual_df.empty else None
 
-        # ------------------------------------------------------------------
-        # RUN SELECTED TIME-SERIES MODEL
-        # ------------------------------------------------------------------
         if fc_model.startswith("4. Joint Bayesian VAR"):
             bvar = fit_and_simulate_bvar1(df_train6, horizon=sim_horizon, decay=fc_decay, n_sims=1500, seed=1836)
             if bvar is None:
@@ -1772,13 +1797,10 @@ with tab6:
                 paths_pop, paths_sol = bvar["paths_pop"], bvar["paths_sol"]
                 n_eff_disp = bvar["n_eff"]
 
-                # Top KPI Strip
                 k1, k2, k3, k4 = st.columns(4)
                 k1.metric("Effective History (N_eff)", f"{n_eff_disp:.1f} yrs", f"Raw: {len(df_train6)} yrs (δ={fc_decay:.2f})", delta_color="off")
-                med_gdp_end = float(np.median(paths_gdp[:, -1]))
-                med_gdpc_end = float(np.median(paths_gdpc[:, -1]))
-                k2.metric(f"Median GDP ({fut_years6[-1]})", f"£{med_gdp_end:,.1f}M", f"90% [{np.percentile(paths_gdp[:, -1], 5):,.0f}, {np.percentile(paths_gdp[:, -1], 95):,.0f}]", delta_color="off")
-                k3.metric(f"Median GDP/c ({fut_years6[-1]})", f"£{med_gdpc_end:,.2f}", f"90% [{np.percentile(paths_gdpc[:, -1], 5):,.1f}, {np.percentile(paths_gdpc[:, -1], 95):,.1f}]", delta_color="off")
+                k2.metric(f"Median GDP ({fut_years6[-1]})", f"£{np.median(paths_gdp[:, -1]):,.1f}M", f"90% [{np.percentile(paths_gdp[:, -1], 5):,.0f}, {np.percentile(paths_gdp[:, -1], 95):,.0f}]", delta_color="off")
+                k3.metric(f"Median GDP/c ({fut_years6[-1]})", f"£{np.median(paths_gdpc[:, -1]):,.2f}", f"90% [{np.percentile(paths_gdpc[:, -1], 5):,.1f}, {np.percentile(paths_gdpc[:, -1], 95):,.1f}]", delta_color="off")
                 if act_gdp is not None and len(act_gdp) > 0:
                     real_end = float(act_gdp[-1])
                     in_90 = np.percentile(paths_gdp[:, -1], 5) <= real_end <= np.percentile(paths_gdp[:, -1], 95)
@@ -1788,14 +1810,12 @@ with tab6:
                 else:
                     k4.metric("GDP/c ↔ SoL Shock Corr.", f"{bvar['corr_mat'][0, 2]:+.2f}", "Joint Covariance Σ", delta_color="off")
 
-                # GRAPH ROW 1: Synchronized Total GDP & GDP per Capita Side-by-Side
                 fc_c1, fc_c2 = st.columns(2)
                 with fc_c1:
-                    plot_fan_chart(hist_tail["year"], hist_tail["gdp"], fut_years6, paths_gdp, f"{name_t6} — Total GDP Fan Chart (Derived: GDP/c × Pop)", "GDP (£ Millions)", act_yrs, act_gdp, color_rgb="46, 134, 171")
+                    plot_fan_chart(hist_tail["year"], hist_tail["gdp"], fut_years6, paths_gdp, f"{name_t6} — Total GDP Fan Chart (Derived: GDP/c × Pop)", "GDP (£ Millions)", act_yrs, act_gdp, color_rgb="46, 134, 171", val_prefix="£", val_suffix="M")
                 with fc_c2:
-                    plot_fan_chart(hist_tail["year"], hist_tail["gdpc"], fut_years6, paths_gdpc, f"{name_t6} — GDP per Capita Fan Chart", "GDP per Capita (£)", act_yrs, act_gdpc, color_rgb="232, 72, 85")
+                    plot_fan_chart(hist_tail["year"], hist_tail["gdpc"], fut_years6, paths_gdpc, f"{name_t6} — GDP per Capita Fan Chart", "GDP per Capita (£)", act_yrs, act_gdpc, color_rgb="232, 72, 85", val_prefix="£")
 
-                # FORMULA & EXPLANATION DIRECTLY BELOW ROW 1
                 with st.container(border=True):
                     st.markdown("#### 📐 Model Equation & What You're Looking At: Joint Bayesian VAR(1)")
                     st.latex(r"\mathbf{y}_t = \mathbf{c} + \mathbf{A}_1 \mathbf{y}_{t-1} + \boldsymbol{\varepsilon}_t, \qquad \mathbf{y}_t = \begin{bmatrix} \Delta \ln \text{GDP/c}_t \\ \Delta \ln \text{Pop}_t \\ \Delta \ln \text{SoL}_t \end{bmatrix}, \qquad \boldsymbol{\varepsilon}_t \sim \mathcal{N}(\mathbf{0}, \boldsymbol{\Sigma})")
@@ -1803,20 +1823,18 @@ with tab6:
                     A1 = bvar["A1"]
                     st.markdown(
                         f"- **Why it's better than two separate forecasts:** Instead of forecasting Total GDP and GDP/c independently (which can contradict each other), the BVAR simulates **productivity (`GDP/c`)**, **demographics (`Pop`)**, and **Standard of Living (`SoL`)** together with correlated shocks ($\\boldsymbol{{\\Sigma}}$), then multiplies $\\text{{GDP/c}} \\times \\text{{Pop}}$ on every single path.\n"
-                        f"- **Your campaign's live estimates:** Own-year momentum is $\\phi_{{\\text{{GDP/c}}}} = {A1[0,0]:+.2f}$, $\\phi_{{\\text{{Pop}}}} = {A1[1,1]:+.2f}$, $\\phi_{{\\text{{SoL}}}} = {A1[2,2]:+.2f}$. Cross-effect from last year's SoL growth onto next year's Population growth (migration/birth effect): $a_{{\\text{{Pop}} \\leftarrow \\text{{SoL}}}} = {A1[1,2]:+.2f}$.\n"
-                        f"- **Bayesian shrinkage (Matrix Normal–Inverse-Wishart):** Weak priors gently pull noisy lag parameters toward zero so short campaigns don't overfit, while exponential decay $\\delta = {fc_decay:.2f}$ compresses history into $N_{{\\text{{eff}}}} = {n_eff_disp:.1f}$ effective recent years."
+                        f"- **Your campaign's live estimates:** Own-year momentum is $\\phi_{{\\text{{GDP/c}}}} = {A1[0,0]:+.3f}$, $\\phi_{{\\text{{Pop}}}} = {A1[1,1]:+.3f}$, $\\phi_{{\\text{{SoL}}}} = {A1[2,2]:+.3f}$. Cross-effect from last year's SoL growth onto next year's Population growth (migration/birth effect): $a_{{\\text{{Pop}} \\leftarrow \\text{{SoL}}}} = {A1[1,2]:+.3f}$.\n"
+                        f"- **Bayesian shrinkage (Minnesota Matrix Normal–Inverse-Wishart):** Variance-scaled priors ($\\lambda = 0.50$) gently regularize noisy lag parameters while exponential decay $\\delta = {fc_decay:.2f}$ compresses history into $N_{{\\text{{eff}}}} = {n_eff_disp:.1f}$ effective recent years."
                     )
 
-                # GRAPH ROW 2: Synchronized Population & Standard of Living Side-by-Side
                 st.divider()
                 st.subheader("Synchronized Demographic & Living Standard Forecasts")
                 fc_c3, fc_c4 = st.columns(2)
                 with fc_c3:
-                    plot_fan_chart(hist_tail["year"], hist_tail["population"], fut_years6, paths_pop, f"{name_t6} — Population Fan Chart", "Population (Millions)", act_yrs, act_pop, color_rgb="42, 157, 143")
+                    plot_fan_chart(hist_tail["year"], hist_tail["population"], fut_years6, paths_pop, f"{name_t6} — Population Fan Chart", "Population (Millions)", act_yrs, act_pop, color_rgb="42, 157, 143", val_suffix="M")
                 with fc_c4:
                     plot_fan_chart(hist_tail["year"], hist_tail["sol"], fut_years6, paths_sol, f"{name_t6} — Standard of Living Fan Chart", "SoL Index", act_yrs, act_sol, color_rgb="155, 93, 229")
 
-                # GRAPH ROW 3: BVAR Structural Diagnostics (Spillover Matrix + Shock Correlation Heatmap)
                 st.divider()
                 st.subheader("BVAR Structural Diagnostics (Spillovers & Correlated Shocks)")
                 dg1, dg2 = st.columns([1.15, 1.0])
@@ -1841,13 +1859,11 @@ with tab6:
                     )
 
         else:
-            # LEVEL 1 (Random Walk NIG) OR LEVEL 2 (Bayesian AR(1) / AR(2)) — Side-by-Side GDP & GDP/c
             _, g_mu_gdp, _ = empirical_bayes_cagr(df_t6, col="logGdpGrowth")
             _, g_mu_gdpc, _ = empirical_bayes_cagr(df_t6, col="logGdpcGrowth")
             x_gdp = df_train6["logGdpGrowth"].replace([np.inf, -np.inf], np.nan).dropna().values
             x_gdpc = df_train6["logGdpcGrowth"].replace([np.inf, -np.inf], np.nan).dropna().values
-            gdp_last = float(df_train6["gdp"].iloc[-1])
-            gdpc_last = float(df_train6["gdpc"].iloc[-1])
+            gdp_last, gdpc_last = float(df_train6["gdp"].iloc[-1]), float(df_train6["gdpc"].iloc[-1])
 
             if fc_model.startswith("1. Bayesian Random Walk"):
                 res_gdp = fit_and_simulate_rw_nig(x_gdp, gdp_last, sim_horizon, g_mu_gdp, decay=fc_decay, n_sims=2000, seed=1836)
@@ -1861,7 +1877,6 @@ with tab6:
             paths_gdp, paths_gdpc = res_gdp["paths"], res_gdpc["paths"]
             n_eff_disp = res_gdp["n_eff"]
 
-            # Top KPI Strip
             k1, k2, k3, k4 = st.columns(4)
             k1.metric("Effective History (N_eff)", f"{n_eff_disp:.1f} yrs", f"Raw: {len(x_gdp)} yrs (δ={fc_decay:.2f})", delta_color="off")
             k2.metric(f"Median GDP ({fut_years6[-1]})", f"£{np.median(paths_gdp[:, -1]):,.1f}M", f"90% [{np.percentile(paths_gdp[:, -1], 5):,.0f}, {np.percentile(paths_gdp[:, -1], 95):,.0f}]", delta_color="off")
@@ -1877,16 +1892,14 @@ with tab6:
             else:
                 phi1 = float(res_gdp["phi"][0])
                 hl_str = f"Half-life: {np.log(0.5)/np.log(abs(phi1)):.1f} yrs" if 0.01 < abs(phi1) < 0.99 else "Instant decay"
-                k4.metric("GDP Persistence (φ₁)", f"{phi1:+.2f}", hl_str, delta_color="off")
+                k4.metric("GDP Persistence (φ₁)", f"{phi1:+.3f}", hl_str, delta_color="off")
 
-            # GRAPH ROW 1: Side-by-Side Total GDP & GDP per Capita Fan Charts
             fc_c1, fc_c2 = st.columns(2)
             with fc_c1:
-                plot_fan_chart(hist_tail["year"], hist_tail["gdp"], fut_years6, paths_gdp, f"{name_t6} — Total GDP Fan Chart", "GDP (£ Millions)", act_yrs, act_gdp, color_rgb="46, 134, 171")
+                plot_fan_chart(hist_tail["year"], hist_tail["gdp"], fut_years6, paths_gdp, f"{name_t6} — Total GDP Fan Chart", "GDP (£ Millions)", act_yrs, act_gdp, color_rgb="46, 134, 171", val_prefix="£", val_suffix="M")
             with fc_c2:
-                plot_fan_chart(hist_tail["year"], hist_tail["gdpc"], fut_years6, paths_gdpc, f"{name_t6} — GDP per Capita Fan Chart", "GDP per Capita (£)", act_yrs, act_gdpc, color_rgb="232, 72, 85")
+                plot_fan_chart(hist_tail["year"], hist_tail["gdpc"], fut_years6, paths_gdpc, f"{name_t6} — GDP per Capita Fan Chart", "GDP per Capita (£)", act_yrs, act_gdpc, color_rgb="232, 72, 85", val_prefix="£")
 
-            # FORMULA & EXPLANATION DIRECTLY BELOW ROW 1
             with st.container(border=True):
                 if p_lags == 0:
                     st.markdown("#### 📐 Model Equation & What You're Looking At: Bayesian Random Walk with Drift (NIG)")
@@ -1894,8 +1907,7 @@ with tab6:
                     st.latex(r"\mu \mid \text{data} \sim t_{2\alpha_n}\!\left(\mu_n,\; s = \sqrt{\frac{\beta_n}{\alpha_n \kappa_n}}\right), \qquad w_t = \delta^{T - t}")
                     st.markdown(
                         f"- **Plain English:** Every future year adds an uncertain structural growth rate $\\mu$ plus a random shock $\\varepsilon_t$. Because neither the true mean $\\mu$ nor the true volatility $\\sigma^2$ is known for sure, the Normal–Inverse-Gamma updates both together—leaving a heavy-tailed **Student-$t$** distribution for $\\mu$.\n"
-                        f"- **Live campaign estimates:** Total GDP structural drift $\\hat{{\\mu}}_{{\\text{{GDP}}}} = {np.expm1(res_gdp['mu_n']):.2%}$ (vol $\\hat{{\\sigma}} \\approx {res_gdp['sigma_post']:.2%}$); GDP per capita drift $\\hat{{\\mu}}_{{\\text{{GDP/c}}}} = {np.expm1(res_gdpc['mu_n']):.2%}$ (vol $\\hat{{\\sigma}} \\approx {res_gdpc['sigma_post']:.2%}$).\n"
-                        f"- **Why the bands fan out:** Both parameter uncertainty (is true growth really 4% or 6%?) and yearly shocks compound multiplicatively across the {sim_horizon}-year horizon."
+                        f"- **Live campaign estimates:** Total GDP structural drift $\\hat{{\\mu}}_{{\\text{{GDP}}}} = {np.expm1(res_gdp['mu_n']):.2%}$ (vol $\\hat{{\\sigma}} \\approx {res_gdp['sigma_post']:.2%}$); GDP per capita drift $\\hat{{\\mu}}_{{\\text{{GDP/c}}}} = {np.expm1(res_gdpc['mu_n']):.2%}$ (vol $\\hat{{\\sigma}} \\approx {res_gdpc['sigma_post']:.2%}$)."
                     )
                 else:
                     st.markdown(f"#### 📐 Model Equation & What You're Looking At: Bayesian AR({p_lags}) Growth Model")
@@ -1903,18 +1915,17 @@ with tab6:
                         st.latex(r"g_t = \alpha + \phi_1 g_{t-1} + \varepsilon_t, \qquad \varepsilon_t \sim \mathcal{N}(0, \sigma^2), \qquad \text{Long-Run Mean } \mu_{\infty} = \frac{\alpha}{1 - \phi_1}")
                         st.markdown(
                             f"- **Plain English:** Unlike the Random Walk, **AR(1)** gives the economy short-term memory. If your save ends during a boom or war recession, the forecast starts from that momentum ($g_T$) and decays back toward long-run growth $\\mu_\\infty$ at speed $\\phi_1$.\n"
-                            f"- **Live campaign estimates (Total GDP):** $\\hat{{\\alpha}} = {res_gdp['alpha_int']:+.4f}$, persistence $\\hat{{\\phi}}_1 = {res_gdp['phi'][0]:+.2f}$, implied long-run growth $\\hat{{\\mu}}_\\infty = {np.expm1(res_gdp['long_run_mu']):.2%}$. "
-                            f"**(GDP/c):** $\\hat{{\\phi}}_1 = {res_gdpc['phi'][0]:+.2f}$, implied long-run growth $\\hat{{\\mu}}_\\infty = {np.expm1(res_gdpc['long_run_mu']):.2%}$."
+                            f"- **Live campaign estimates (Total GDP):** $\\hat{{\\alpha}} = {res_gdp['alpha_int']:+.4f}$, persistence $\\hat{{\\phi}}_1 = {res_gdp['phi'][0]:+.3f}$, implied long-run growth $\\hat{{\\mu}}_\\infty = {np.expm1(res_gdp['long_run_mu']):.2%}$. "
+                            f"**(GDP/c):** $\\hat{{\\phi}}_1 = {res_gdpc['phi'][0]:+.3f}$, implied long-run growth $\\hat{{\\mu}}_\\infty = {np.expm1(res_gdpc['long_run_mu']):.2%}$."
                         )
                     else:
                         st.latex(r"g_t = \alpha + \phi_1 g_{t-1} + \phi_2 g_{t-2} + \varepsilon_t, \qquad \text{Long-Run Mean } \mu_{\infty} = \frac{\alpha}{1 - \phi_1 - \phi_2}")
                         st.markdown(
                             f"- **Plain English:** **AR(2)** looks two years back, allowing it to capture multi-year **cyclical bounce-backs** (e.g., a contraction in year $t-2$ followed by a recovery wave in year $t-1$).\n"
-                            f"- **Live campaign estimates (Total GDP):** $\\hat{{\\phi}}_1 = {res_gdp['phi'][0]:+.2f}$, $\\hat{{\\phi}}_2 = {res_gdp['phi'][1]:+.2f}$, long-run growth $\\hat{{\\mu}}_\\infty = {np.expm1(res_gdp['long_run_mu']):.2%}$. "
-                            f"**(GDP/c):** $\\hat{{\\phi}}_1 = {res_gdpc['phi'][0]:+.2f}$, $\\hat{{\\phi}}_2 = {res_gdpc['phi'][1]:+.2f}$, long-run growth $\\hat{{\\mu}}_\\infty = {np.expm1(res_gdpc['long_run_mu']):.2%}$."
+                            f"- **Live campaign estimates (Total GDP):** $\\hat{{\\phi}}_1 = {res_gdp['phi'][0]:+.3f}$, $\\hat{{\\phi}}_2 = {res_gdp['phi'][1]:+.3f}$, long-run growth $\\hat{{\\mu}}_\\infty = {np.expm1(res_gdp['long_run_mu']):.2%}$. "
+                            f"**(GDP/c):** $\\hat{{\\phi}}_1 = {res_gdpc['phi'][0]:+.3f}$, $\\hat{{\\phi}}_2 = {res_gdpc['phi'][1]:+.3f}$, long-run growth $\\hat{{\\mu}}_\\infty = {np.expm1(res_gdpc['long_run_mu']):.2%}$."
                         )
 
-            # GRAPH ROW 2: Posterior Parameter Densities (Side-by-Side)
             st.divider()
             st.subheader("Posterior Parameter Uncertainty (GDP vs. GDP per Capita)")
             pd1, pd2 = st.columns(2)
@@ -1935,7 +1946,7 @@ with tab6:
                         phi1_draws = r_obj["phi_draws"][:, 0]
                         fig_p = go.Figure(go.Histogram(x=phi1_draws, nbinsx=45, histnorm="probability density", marker_color="#2E86AB", opacity=0.75, name="Posterior φ₁"))
                         fig_p.add_vline(x=0.0, line_dash="dash", line_color="#888", annotation_text="0 (No Memory)")
-                        fig_p.add_vline(x=float(np.mean(phi1_draws)), line_dash="dot", line_color="#E84855", annotation_text=f"Mean: {np.mean(phi1_draws):+.2f}")
+                        fig_p.add_vline(x=float(np.mean(phi1_draws)), line_dash="dot", line_color="#E84855", annotation_text=f"Mean: {np.mean(phi1_draws):+.3f}")
                         fig_p.update_layout(title=dict(text=f"{lbl}: Posterior Persistence Parameter (φ₁)", font=dict(size=15), x=0.5, xanchor="center"), xaxis=dict(title="Autoregressive Lag φ₁", showgrid=True, gridcolor="rgba(128,128,128,0.2)"), yaxis=dict(title="Density", showgrid=True, gridcolor="rgba(128,128,128,0.2)"), height=370, margin=dict(t=60, b=30, l=15, r=15))
                         st.plotly_chart(fig_p, **PLOT_STRETCH)
 
